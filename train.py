@@ -221,6 +221,11 @@ def train_actor_critic(
     c_opt,
     settings,
 ):
+    # The World Model was optimized in the preceding phase. Clear those
+    # gradients so Actor-Critic optimization cannot leave stale gradients
+    # looking like policy-training gradients.
+    wm.zero_grad(set_to_none=True)
+
     obs_np, action_np, _, _, mask_np = buffer.sample_sequence(
         batch_size=settings.batch_size,
         seq_len=settings.seq_len,
@@ -309,6 +314,12 @@ def train(settings=None, total_steps=None, warmup_episodes=None, collect_every=N
         if settings.env_mode == "crafter" and games is None
         else tuple(games or settings.atari_games)
     )
+    settings.validate(games=selected_games)
+    if total_steps < 0 or warmup_episodes < 0 or collect_every <= 0:
+        raise ValueError(
+            "total_steps and warmup_episodes must be non-negative, and "
+            "collect_every must be positive."
+        )
     np.random.seed(settings.seed)
     torch.manual_seed(settings.seed)
 

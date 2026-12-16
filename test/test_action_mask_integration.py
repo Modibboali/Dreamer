@@ -2,13 +2,14 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from types import SimpleNamespace
 
 from actor import Actor
 from critic import Critic
 from imagine import imagine_rollout
 from losses import compute_loss
 from replay_buffer import ReplayBuffer
-from train import collect_episode
+from train import collect_episode, train_actor_critic
 
 
 ACTION_DIM = 18
@@ -37,6 +38,9 @@ class FakeEnv:
 
 
 class FakeRSSM:
+    def __init__(self, anchor):
+        self.anchor = anchor
+
     def init_state(self, batch, device):
         return (
             torch.zeros(batch, 2, device=device),
@@ -49,18 +53,26 @@ class FakeRSSM:
         return h, s, None, None
 
     def imagine_step(self, h_prev, s_prev, a_prev):
-        return h_prev + 1.0, s_prev + 1.0, None
+        return h_prev + 1.0 + self.anchor, s_prev + 1.0, None
 
 
 class FakeWorldModel(nn.Module):
     def __init__(self):
         super().__init__()
         self.anchor = nn.Parameter(torch.zeros(1))
-        self.rssm = FakeRSSM()
+        self.rssm = FakeRSSM(self.anchor)
         self.encoder = nn.Identity()
         self.reward_head = nn.Linear(4, 255)
         self.continue_head = nn.Linear(4, 1)
         self.twohot = FakeTwoHot()
+
+    def observe(self, obs_seq, action_seq):
+        batch, time = action_seq.shape[:2]
+        device = action_seq.device
+        return {
+            "h_seq": torch.zeros(batch, time, 2, device=device),
+            "s_seq": torch.zeros(batch, time, 2, device=device),
+        }
 
 
 class FakeTwoHot:
@@ -149,3 +161,50 @@ def test_imagination_and_loss_use_per_start_masks():
     (actor_loss + critic_loss).backward()
     assert actor.fc3.weight.grad is not None
     assert critic.fc3.weight.grad is not None
+    assert all(parameter.grad is None for parameter in wm.parameters())
+
+
+def test_train_actor_critic_does_not_backpropagate_into_world_model():
+    wm = FakeWorldModel()
+    actor = Actor(latent_dim=4, action_dim=ACTION_DIM, hidden_dim=8)
+    critic = Critic(latent_dim=4, hidden_dim=8)
+    target_critic = Critic(latent_dim=4, hidden_dim=8)
+    mask = make_mask([0, 1])
+    buffer = ReplayBuffer(obs_shape=(4, 4, 3), max_episodes=2, max_steps=2)
+    observations = [np.zeros((4, 4, 3), dtype=np.uint8)] * 3
+    buffer.add_episode(
+        observations, [0, 1], [0.0, 0.0], action_mask=mask
+    )
+
+    settings = SimpleNamespace(
+        batch_size=1,
+        seq_len=2,
+        device=torch.device("cpu"),
+        action_dim=ACTION_DIM,
+        hidden_dim=2,
+        s_dim=2,
+        horizon=2,
+        entropy_coef=3e-4,
+        lam=0.95,
+        grad_clip=100.0,
+        tau=0.98,
+    )
+    actor_opt = torch.optim.Adam(actor.parameters(), lr=1e-3)
+    critic_opt = torch.optim.Adam(critic.parameters(), lr=1e-3)
+
+    actor_loss, critic_loss = train_actor_critic(
+        buffer,
+        wm,
+        actor,
+        critic,
+        target_critic,
+        actor_opt,
+        critic_opt,
+        settings,
+    )
+
+    assert torch.isfinite(actor_loss)
+    assert torch.isfinite(critic_loss)
+    assert any(parameter.grad is not None for parameter in actor.parameters())
+    assert any(parameter.grad is not None for parameter in critic.parameters())
+    assert all(parameter.grad is None for parameter in wm.parameters())

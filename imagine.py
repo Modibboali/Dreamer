@@ -29,17 +29,23 @@ def imagine_rollout(world_model,actor,start_h,start_s,action_mask,
         action=action_dist.sample()
         action_list.append(action)
 
-        latent=torch.cat([h,s],dim=-1)
-        reward_bin_logits=world_model.reward_head(latent)
-        reward_prob=F.softmax(reward_bin_logits,dim=-1)
-        reward=world_model.twohot.decode(reward_prob).detach()
-        reward_list.append(reward)
+        # Actor-Critic learning uses the model predictions as detached
+        # targets. Keeping these computations under no_grad also prevents
+        # World Model parameter graphs from being retained or accumulated.
+        with torch.no_grad():
+            latent=torch.cat([h,s],dim=-1)
+            reward_bin_logits=world_model.reward_head(latent)
+            reward_prob=F.softmax(reward_bin_logits,dim=-1)
+            reward=world_model.twohot.decode(reward_prob)
+            reward_list.append(reward)
 
-        continue_logits=world_model.continue_head(latent)
-        continue_=torch.sigmoid(continue_logits).detach().squeeze(-1)
-        continue_list.append(continue_)
+            continue_logits=world_model.continue_head(latent)
+            continue_=torch.sigmoid(continue_logits).squeeze(-1)
+            continue_list.append(continue_)
 
-        h,s,_=world_model.rssm.imagine_step(h,s,action.detach())
+            h,s,_=world_model.rssm.imagine_step(h,s,action.detach())
+            h=h.detach()
+            s=s.detach()
 
     h_seq=torch.stack(h_list,dim=0)
     s_seq=torch.stack(s_list,dim=0)

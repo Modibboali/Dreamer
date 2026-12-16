@@ -1,115 +1,149 @@
-import torch
-import torch.nn.functional as F
+import argparse
+
 import numpy as np
-import os
-import gym
-import crafter
-import imageio
+import torch
 
-from world_model import WorldModel
 from actor import Actor
-from config import *
+from config import Config
+from world_model import WorldModel
 
-cfg=Config()
 
+def load_agent(settings=None, checkpoint_dir="checkpoint"):
+    settings = settings or Config()
+    wm = WorldModel(
+        hidden_dim=settings.hidden_dim,
+        a_dim=settings.action_dim,
+        groups=settings.groups,
+        classes=settings.classes,
+        hidden_head=settings.hidden_head,
+    ).to(settings.device)
+    actor = Actor(
+        latent_dim=settings.latent_dim,
+        action_dim=settings.action_dim,
+        hidden_dim=settings.ac_hidden_dim,
+    ).to(settings.device)
 
-def load_agent():
-    wm=WorldModel(hidden_dim=cfg.hidden_dim,a_dim=cfg.action_dim,
-                    groups=cfg.groups,classes=cfg.classes,
-                    hidden_head=cfg.hidden_head).to(cfg.device)
-    actor=Actor(latent_dim=cfg.latent_dim,action_dim=cfg.action_dim,
-                  hidden_dim=cfg.ac_hidden_dim).to(cfg.device)
-
-    wm.load_state_dict(torch.load("checkpoint/wm.pth",map_location=cfg.device))
-    actor.load_state_dict(torch.load("checkpoint/actor.pth",map_location=cfg.device))
+    wm.load_state_dict(torch.load(
+        f"{checkpoint_dir}/wm.pth", map_location=settings.device
+    ))
+    actor.load_state_dict(torch.load(
+        f"{checkpoint_dir}/actor.pth", map_location=settings.device
+    ))
     wm.eval()
     actor.eval()
-    return wm,actor
+    return wm, actor
+
+
+def _reset_env(env, seed=None):
+    result = env.reset(seed=seed) if seed is not None else env.reset()
+    if isinstance(result, tuple) and len(result) == 2:
+        return result
+    return result, {}
+
+
+def _step_env(env, action):
+    result = env.step(int(action))
+    if len(result) == 5:
+        obs, reward, terminated, truncated, info = result
+        return obs, float(reward), bool(terminated), bool(truncated), info
+    if len(result) == 4:
+        obs, reward, done, info = result
+        return obs, float(reward), bool(done), False, info
+    raise ValueError(f"Unexpected environment step result of length {len(result)}.")
 
 
 @torch.no_grad()
-def watch_dream(wm,actor,context_steps=25,dream_steps=25,out_path="dream.gif"):
-    """
-    Roll the real env for `context_steps` (posterior, grounded in real frames),
-    then cut the observations off and let the world model DREAM forward
-    `dream_steps` using imagine_step (prior only). Decode both and stack
-    real | dreamed side by side.
-    """
-    env=gym.make("CrafterReward-v1")
-    obs=env.reset()
-    action_mask=np.zeros(cfg.action_dim,dtype=np.bool_)
-    action_mask[:env.action_space.n]=True
-    action_mask=torch.from_numpy(action_mask).to(cfg.device)
+def collect_gameplay(env, wm, actor, steps, device, seed=None):
+    """Run the trained policy in an Atari environment and collect real frames."""
+    obs, _ = _reset_env(env, seed=seed)
+    action_mask = np.asarray(env.action_mask, dtype=np.bool_)
+    if action_mask.shape != (18,) or not action_mask.any():
+        raise ValueError("Atari environment has an invalid action mask.")
+    mask = torch.as_tensor(action_mask, dtype=torch.bool, device=device)
 
-    h,s=wm.rssm.init_state(1,cfg.device)
-    a_prev=torch.zeros(1,cfg.action_dim,device=cfg.device)
+    h, s = wm.rssm.init_state(1, device)
+    previous_action = torch.zeros(1, 18, device=device)
+    frames = [np.asarray(obs, dtype=np.uint8)]
+    actions = []
+    total_reward = 0.0
 
-    real_frames=[]
-    recon_frames=[]
+    for _ in range(steps):
+        obs_tensor = torch.as_tensor(obs, device=device).unsqueeze(0)
+        embed = wm.encoder(obs_tensor)
+        h, s, _, _ = wm.rssm.obs_step(
+            h_prev=h,
+            s_prev=s,
+            a_prev=previous_action,
+            obs_embed=embed,
+        )
 
-    # ---- CONTEXT PHASE: real observations, posterior path ----
-    for _ in range(context_steps):
-        obs_t=torch.from_numpy(obs).unsqueeze(0).to(cfg.device)
-        embed=wm.encoder(obs_t)
-        h,s,_,_=wm.rssm.obs_step(h,s,a_prev,embed)
+        action_dist = actor(h, s, mask)
+        action_onehot = action_dist.sample()
+        action = int(action_onehot.argmax(dim=-1).item())
+        if not action_mask[action]:
+            raise RuntimeError(f"Actor selected masked Atari action {action}.")
 
-        # decode the model's reconstruction of the current state
-        latent=torch.cat([h, s],dim=-1)
-        recon=wm.decoder(latent)                      # (1,3,64,64) in [0,1]
-
-        real_frames.append(obs.astype(np.uint8))
-        recon_frames.append(to_frame(recon))
-
-        dist=actor(h,s,action_mask)
-        action_onehot=dist.sample()
-        a_prev=action_onehot
-        a_t=action_onehot.argmax(-1).item()
-
-        obs,reward,done,info=env.step(a_t)
-        if done:
-            obs=env.reset()
-            h, s=wm.rssm.init_state(1,cfg.device)
-            a_prev=torch.zeros(1,cfg.action_dim,device=cfg.device)
-
-    # ---- DREAM PHASE: no more real observations, prior path only ----
-    # keep stepping the REAL env in parallel just to have something to compare against
-    for _ in range(dream_steps):
-        # the model dreams: imagine_step advances state with NO observation
-        dist=actor(h, s, action_mask)
-        action_onehot=dist.sample()
-        a_t=action_onehot.argmax(-1).item()
-        h,s,_=wm.rssm.imagine_step(h,s,action_onehot)
-
-        latent=torch.cat([h, s],dim=-1)
-        dreamed=wm.decoder(latent)
-
-        # real env steps with the same action, for side-by-side truth
-        obs,reward,done,info=env.step(a_t)
-
-        real_frames.append(obs.astype(np.uint8))
-        recon_frames.append(to_frame(dreamed))
-        if done:
+        next_obs, reward, terminated, truncated, _ = _step_env(env, action)
+        actions.append(action)
+        total_reward += reward
+        frames.append(np.asarray(next_obs, dtype=np.uint8))
+        previous_action = action_onehot
+        obs = next_obs
+        if terminated or truncated:
             break
 
-    env.close()
-
-    # stack real | model  side by side, write a gif
-    combined=[]
-    for real,model in zip(real_frames,recon_frames):
-        pair=np.concatenate([real,model], axis=1)   # (64, 128, 3)
-        combined.append(pair)
-
-    imageio.mimsave(out_path,combined,fps=8)
-    print(f"saved {out_path}  (left = real Crafter, right = world model)")
-    print(f"context steps: {context_steps} (grounded), dream steps: {dream_steps} (imagined)")
+    return frames, actions, total_reward
 
 
-def to_frame(x):
-    """(1,3,64,64) float [0,1]  ->  (64,64,3) uint8"""
-    x=x.squeeze(0).permute(1, 2, 0).clamp(0, 1).cpu().numpy()
-    return (x * 255).astype(np.uint8)
+def watch_atari(
+    game="breakout",
+    steps=500,
+    out_path=None,
+    fps=30,
+    checkpoint_dir="checkpoint",
+    seed=0,
+):
+    """Evaluate one Atari game and write the actual gameplay as a GIF."""
+    from envs.atari import GAMES, make_atari
+
+    if game not in GAMES:
+        raise ValueError(f"Unknown game '{game}'. Available games: {list(GAMES)}")
+    if steps <= 0 or fps <= 0:
+        raise ValueError("steps and fps must be positive.")
+
+    settings = Config()
+    wm, actor = load_agent(settings, checkpoint_dir=checkpoint_dir)
+    env = make_atari(game)
+    if out_path is None:
+        out_path = f"{game}_gameplay.gif"
+
+    try:
+        frames, actions, total_reward = collect_gameplay(
+            env, wm, actor, steps, settings.device, seed=seed
+        )
+        import imageio.v2 as imageio
+        imageio.mimsave(out_path, frames, duration=1.0 / fps, loop=0)
+    finally:
+        env.close()
+
+    print(
+        f"saved {out_path}; game={game}; frames={len(frames)}; "
+        f"actions={len(actions)}; return={total_reward:.1f}"
+    )
 
 
 if __name__ == "__main__":
-    wm,actor=load_agent()
-    watch_dream(wm,actor,context_steps=25,dream_steps=25)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--game", default="breakout")
+    parser.add_argument("--steps", type=int, default=500)
+    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--out", default=None)
+    parser.add_argument("--checkpoint-dir", default="checkpoint")
+    args = parser.parse_args()
+    watch_atari(
+        game=args.game,
+        steps=args.steps,
+        fps=args.fps,
+        out_path=args.out,
+        checkpoint_dir=args.checkpoint_dir,
+    )
