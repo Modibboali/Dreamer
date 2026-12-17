@@ -9,7 +9,7 @@ from critic import Critic
 from imagine import imagine_rollout
 from losses import compute_loss
 from replay_buffer import ReplayBuffer
-from train import collect_episode, train_actor_critic
+from train import collect_episode, collect_episode_batch, train_actor_critic
 
 
 ACTION_DIM = 18
@@ -106,6 +106,38 @@ def test_collector_and_replay_preserve_mask_and_action():
     assert all(mask[action] for action in env.actions)
     assert np.array_equal(buffer.actions[0, :3], env.actions)
     assert np.array_equal(buffer.action_masks[0], mask)
+
+
+def test_parallel_episode_collection_preserves_each_game_mask():
+    from concurrent.futures import ThreadPoolExecutor
+
+    mask_a = make_mask([0, 4])
+    mask_b = make_mask([2, 9])
+    envs = {"game_a": FakeEnv(mask_a), "game_b": FakeEnv(mask_b)}
+    wm = FakeWorldModel()
+    actor = Actor(latent_dim=4, action_dim=ACTION_DIM, hidden_dim=8)
+    buffer = ReplayBuffer(obs_shape=(4, 4, 3), max_episodes=4, max_steps=3)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        stats = collect_episode_batch(
+            envs,
+            ["game_a", "game_b"],
+            wm,
+            actor,
+            buffer,
+            max_steps=3,
+            action_dim=ACTION_DIM,
+            device=torch.device("cpu"),
+            random_actions=True,
+            first_episode_index=0,
+            executor=executor,
+        )
+
+    assert [item["game"] for item in stats] == ["game_a", "game_b"]
+    assert buffer.num_episodes == 2
+    for index, mask in enumerate((mask_a, mask_b)):
+        assert np.array_equal(buffer.action_masks[index], mask)
+        assert np.all(mask[buffer.actions[index, :3]])
 
 
 def test_replay_mixed_masks_are_aligned():

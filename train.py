@@ -1,6 +1,9 @@
 import argparse
+import csv
 import os
 from pathlib import Path
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -17,7 +20,7 @@ from critic import Critic, update_target
 from imagine import imagine_rollout
 from losses import compute_loss
 from replay_buffer import ReplayBuffer
-from utils.action_selection import select_env_action, select_random_action
+from utils.action_selection import select_env_action
 from world_model import WorldModel
 from config import Config
 
@@ -70,6 +73,52 @@ def save_checkpoints(checkpoint_dir, wm, actor, critic):
     torch.save(actor.state_dict(), checkpoint_dir / "actor.pth")
     torch.save(critic.state_dict(), checkpoint_dir / "critic.pth")
     print(f"Saved checkpoints to {checkpoint_dir.resolve()}")
+
+
+LOG_FIELDS = (
+    "timestamp",
+    "event",
+    "step",
+    "episode",
+    "game",
+    "return",
+    "episode_length",
+    "wm_loss",
+    "actor_loss",
+    "critic_loss",
+    "collection_seconds",
+    "update_seconds",
+    "environment_steps_per_second",
+    "updates_per_second",
+    "device",
+    "parallel_collectors",
+)
+
+
+class TrainingLogger:
+    """Write machine-readable metrics and concise human-readable progress."""
+
+    def __init__(self, path, device, parallel_collectors):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = self.path.open("w", newline="", encoding="utf-8")
+        self._writer = csv.DictWriter(self._file, fieldnames=LOG_FIELDS)
+        self._writer.writeheader()
+        self.device = str(device)
+        self.parallel_collectors = int(parallel_collectors)
+
+    def log(self, event, **values):
+        row = {field: "" for field in LOG_FIELDS}
+        row.update(values)
+        row["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        row["event"] = event
+        row["device"] = self.device
+        row["parallel_collectors"] = self.parallel_collectors
+        self._writer.writerow(row)
+        self._file.flush()
+
+    def close(self):
+        self._file.close()
 
 
 def build_agent(settings):
@@ -163,6 +212,7 @@ def collect_episode(
     device=None,
     random_actions=False,
     seed=None,
+    return_episode=False,
 ):
     """Collect one episode through the real Dreamer posterior/action path.
 
@@ -178,6 +228,7 @@ def collect_episode(
     previous_action = torch.zeros(1, action_dim, device=device)
     obs_list = [obs]
     action_list, reward_list, continuation_list = [], [], []
+    rng = np.random.default_rng(seed)
 
     with torch.no_grad():
         for _ in range(max_steps):
@@ -191,7 +242,10 @@ def collect_episode(
             )
 
             if random_actions:
-                action_index = select_random_action(action_mask)
+                # Use an episode-local generator so parallel collectors do
+                # not contend for NumPy's process-global random state.
+                valid_actions = np.flatnonzero(action_mask)
+                action_index = int(rng.choice(valid_actions))
             else:
                 action_index = select_env_action(
                     actor,
@@ -222,14 +276,95 @@ def collect_episode(
             if terminated or truncated:
                 break
 
-    buffer.add_episode(
-        obs_list,
-        action_list,
-        reward_list,
-        action_mask=action_mask,
-        continuation_list=continuation_list,
-    )
-    return float(np.sum(reward_list))
+    episode_return = float(np.sum(reward_list))
+    if buffer is not None:
+        buffer.add_episode(
+            obs_list,
+            action_list,
+            reward_list,
+            action_mask=action_mask,
+            continuation_list=continuation_list,
+        )
+
+    if return_episode:
+        return episode_return, {
+            "observations": obs_list,
+            "actions": action_list,
+            "rewards": reward_list,
+            "continuations": continuation_list,
+            "action_mask": action_mask,
+        }
+    return episode_return
+
+
+def collect_episode_batch(
+    envs,
+    games,
+    wm,
+    actor,
+    buffer,
+    max_steps,
+    action_dim,
+    device,
+    random_actions,
+    first_episode_index,
+    executor=None,
+):
+    """Collect independent game episodes, optionally in parallel.
+
+    Each game owns its environment. Rollouts return episode data to the main
+    thread, where replay-buffer writes happen sequentially. This keeps the
+    circular buffer and optimizer state single-owner while allowing Atari
+    stepping and read-only policy/world-model inference to overlap.
+    """
+    if not games:
+        return []
+    if len(set(games)) != len(games):
+        raise ValueError("A parallel collection batch cannot reuse an environment.")
+
+    def collect(game, episode_index):
+        return collect_episode(
+            envs[game],
+            wm,
+            actor,
+            None,
+            max_steps,
+            action_dim=action_dim,
+            device=device,
+            random_actions=random_actions,
+            seed=episode_index,
+            return_episode=True,
+        )
+
+    if executor is None:
+        collected = [
+            collect(game, first_episode_index + offset)
+            for offset, game in enumerate(games)
+        ]
+    else:
+        futures = [
+            executor.submit(collect, game, first_episode_index + offset)
+            for offset, game in enumerate(games)
+        ]
+        collected = [future.result() for future in futures]
+
+    stats = []
+    for game, (episode_return, episode) in zip(games, collected):
+        buffer.add_episode(
+            episode["observations"],
+            episode["actions"],
+            episode["rewards"],
+            action_mask=episode["action_mask"],
+            continuation_list=episode["continuations"],
+        )
+        stats.append(
+            {
+                "game": game,
+                "return": episode_return,
+                "length": len(episode["actions"]),
+            }
+        )
+    return stats
 
 
 def train_wm(buffer, wm, wm_opt, settings):
@@ -356,11 +491,15 @@ def train(
     games=None,
     checkpoint_dir=None,
     cpu_threads=None,
+    collect_workers=1,
+    log_file=None,
 ):
     """Train shared Dreamer components with round-robin environment scheduling.
 
     The optional arguments make this function convenient to call from a
-    Kaggle notebook while retaining the original programmatic API.
+    Kaggle notebook while retaining the original programmatic API. When
+    ``collect_workers`` is greater than one, independent game rollouts run in
+    parallel and replay/optimizer updates remain in the main thread.
     """
     settings = settings or Config()
     configure_cpu_threads(cpu_threads)
@@ -372,6 +511,7 @@ def train(
     checkpoint_dir = (
         default_checkpoint_dir() if checkpoint_dir is None else Path(checkpoint_dir)
     )
+    collect_workers = int(collect_workers)
     selected_games = (
         ("crafter",)
         if settings.env_mode == "crafter" and games is None
@@ -383,9 +523,21 @@ def train(
             "total_steps and warmup_episodes must be non-negative, and "
             "collect_every must be positive."
         )
+    if collect_workers <= 0:
+        raise ValueError("collect_workers must be positive.")
+    if collect_workers > len(selected_games):
+        raise ValueError(
+            "collect_workers cannot exceed the number of selected games; "
+            "each collector needs its own environment."
+        )
+    log_file = (
+        checkpoint_dir / "training_log.csv"
+        if log_file is None
+        else Path(log_file)
+    )
     print(
         f"Training on {settings.device}; games={', '.join(selected_games)}; "
-        f"gradient_steps={total_steps}"
+        f"gradient_steps={total_steps}; collectors={collect_workers}"
     )
     np.random.seed(settings.seed)
     torch.manual_seed(settings.seed)
@@ -401,51 +553,137 @@ def train(
     actor_opt = torch.optim.Adam(actor.parameters(), lr=settings.a_lr)
     critic_opt = torch.optim.Adam(critic.parameters(), lr=settings.c_lr)
 
-    envs = _make_envs(settings, selected_games)
+    logger = TrainingLogger(log_file, settings.device, collect_workers)
+    logger.log("run_start", step=0, game="|".join(selected_games))
+    envs = {}
+    collector_executor = None
     episode_index = 0
     returns_log = []
     last_return = 0.0
+    last_collection_seconds = 0.0
+    last_environment_steps_per_second = 0.0
+    run_start = time.perf_counter()
+
+    def collect_games(game_batch, random_actions, step):
+        nonlocal episode_index, last_return
+        nonlocal last_collection_seconds, last_environment_steps_per_second
+        collection_start = time.perf_counter()
+        stats = collect_episode_batch(
+            envs,
+            game_batch,
+            wm,
+            actor,
+            buffer,
+            settings.max_steps,
+            settings.action_dim,
+            settings.device,
+            random_actions,
+            settings.seed + episode_index,
+            executor=collector_executor,
+        )
+        last_collection_seconds = time.perf_counter() - collection_start
+        episode_index += len(stats)
+        last_environment_steps_per_second = (
+            sum(item["length"] for item in stats) / last_collection_seconds
+            if last_collection_seconds > 0
+            else 0.0
+        )
+        for item in stats:
+            last_return = item["return"]
+            returns_log.append(last_return)
+            logger.log(
+                "episode",
+                step=step,
+                episode=episode_index,
+                game=item["game"],
+                **{
+                    "return": item["return"],
+                    "episode_length": item["length"],
+                    "collection_seconds": last_collection_seconds,
+                    "environment_steps_per_second": (
+                        item["length"] / last_collection_seconds
+                        if last_collection_seconds > 0
+                        else 0.0
+                    ),
+                },
+            )
+            print(
+                f"episode {episode_index:>5} | {item['game']:<14} | "
+                f"return {item['return']:>8.2f} | steps {item['length']:>4} | "
+                f"collect {last_collection_seconds:>6.2f}s | "
+                f"env {last_environment_steps_per_second:>7.1f} steps/s"
+            )
 
     try:
-        for _ in range(warmup_episodes):
-            game = selected_games[episode_index % len(selected_games)]
-            last_return = collect_episode(
-                envs[game], wm, actor, buffer, settings.max_steps,
-                action_dim=settings.action_dim, device=settings.device,
-                random_actions=True, seed=settings.seed + episode_index,
+        envs = _make_envs(settings, selected_games)
+        if collect_workers > 1:
+            collector_executor = ThreadPoolExecutor(max_workers=collect_workers)
+
+        while episode_index < warmup_episodes:
+            batch_size = min(
+                collect_workers,
+                len(selected_games),
+                warmup_episodes - episode_index,
             )
-            episode_index += 1
-            returns_log.append(last_return)
+            batch_games = [
+                selected_games[(episode_index + offset) % len(selected_games)]
+                for offset in range(batch_size)
+            ]
+            collect_games(batch_games, random_actions=True, step=0)
 
         for step in tqdm(range(total_steps)):
+            update_start = time.perf_counter()
             if step % collect_every == 0:
-                game = selected_games[episode_index % len(selected_games)]
-                last_return = collect_episode(
-                    envs[game], wm, actor, buffer, settings.max_steps,
-                    action_dim=settings.action_dim, device=settings.device,
-                    random_actions=False, seed=settings.seed + episode_index,
-                )
-                episode_index += 1
-                returns_log.append(last_return)
+                batch_size = min(collect_workers, len(selected_games))
+                batch_games = [
+                    selected_games[(episode_index + offset) % len(selected_games)]
+                    for offset in range(batch_size)
+                ]
+                collect_games(batch_games, random_actions=False, step=step)
 
             wm_losses = train_wm(buffer, wm, wm_opt, settings)
             actor_loss, critic_loss = train_actor_critic(
                 buffer, wm, actor, critic, target_critic,
                 actor_opt, critic_opt, settings,
             )
+            update_seconds = time.perf_counter() - update_start
+            wm_loss = float(wm_losses["total_loss"].detach().cpu().item())
+            actor_loss_value = float(actor_loss.detach().cpu().item())
+            critic_loss_value = float(critic_loss.detach().cpu().item())
+            updates_per_second = 1.0 / update_seconds if update_seconds > 0 else 0.0
+            logger.log(
+                "train_step",
+                step=step,
+                episode=episode_index,
+                **{
+                    "return": last_return,
+                    "wm_loss": wm_loss,
+                    "actor_loss": actor_loss_value,
+                    "critic_loss": critic_loss_value,
+                    "collection_seconds": last_collection_seconds,
+                    "update_seconds": update_seconds,
+                    "environment_steps_per_second": last_environment_steps_per_second,
+                    "updates_per_second": updates_per_second,
+                },
+            )
 
             if step % settings.log_every == 0:
                 print(
-                    f"step {step}: wm={wm_losses['total_loss'].item():.2f} "
-                    f"L_a={actor_loss.item():.3f} "
-                    f"L_c={critic_loss.item():.3f} ret={last_return:.1f}"
+                    f"step {step:>6}/{total_steps} | wm {wm_loss:>8.3f} | "
+                    f"actor {actor_loss_value:>8.3f} | critic {critic_loss_value:>8.3f} | "
+                    f"return {last_return:>8.2f} | update {update_seconds:>6.2f}s | "
+                    f"{updates_per_second:>6.2f} updates/s | "
+                    f"elapsed {(time.perf_counter() - run_start) / 60:>7.1f} min"
                 )
 
             if step % settings.save_every == 0:
                 save_checkpoints(checkpoint_dir, wm, actor, critic)
     finally:
+        if collector_executor is not None:
+            collector_executor.shutdown(wait=True)
         for env in envs.values():
             env.close()
+        logger.close()
 
     # Always leave a usable checkpoint in /kaggle/working, even when the run
     # ends before the next periodic save interval.
@@ -453,7 +691,7 @@ def train(
     return returns_log
 
 
-def smoke_test(checkpoint_dir=None):
+def smoke_test(checkpoint_dir=None, collect_workers=1, log_file=None):
     """Short CPU-friendly path that exercises all six Atari environments."""
     settings = Config(
         total_steps=1,
@@ -469,7 +707,12 @@ def smoke_test(checkpoint_dir=None):
         save_every=10_000,
         env_mode="atari",
     )
-    returns = train(settings, checkpoint_dir=checkpoint_dir)
+    returns = train(
+        settings,
+        checkpoint_dir=checkpoint_dir,
+        collect_workers=collect_workers,
+        log_file=log_file,
+    )
     print(f"Atari smoke test passed; collected {len(returns)} episodes.")
 
 
@@ -540,9 +783,27 @@ if __name__ == "__main__":
         default=None,
         help="Explicit PyTorch CPU thread count when running without a GPU.",
     )
+    parser.add_argument(
+        "--collect-workers",
+        type=int,
+        default=1,
+        help=(
+            "Parallel Atari rollout workers. Use 6 for all six games; "
+            "default 1 preserves sequential collection."
+        ),
+    )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        help="CSV metrics path; defaults to <checkpoint-dir>/training_log.csv.",
+    )
     args = parser.parse_args()
     if args.smoke_test:
-        smoke_test(checkpoint_dir=args.checkpoint_dir)
+        smoke_test(
+            checkpoint_dir=args.checkpoint_dir,
+            collect_workers=args.collect_workers,
+            log_file=args.log_file,
+        )
     else:
         config_kwargs = {
             name: value
@@ -563,4 +824,6 @@ if __name__ == "__main__":
             games=args.games,
             checkpoint_dir=args.checkpoint_dir,
             cpu_threads=args.cpu_threads,
+            collect_workers=args.collect_workers,
+            log_file=args.log_file,
         )
