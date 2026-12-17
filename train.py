@@ -137,9 +137,16 @@ class _WorldModelLossForward(nn.Module):
         self.world_model = world_model
 
     def forward(self, obs_seq, action_seq, reward_seq, continue_seq):
-        return self.world_model.compute_loss(
+        losses = self.world_model.compute_loss(
             obs_seq, action_seq, reward_seq, continue_seq
         )
+        # Make scalar losses one-element tensors before DataParallel gathers
+        # them. This avoids the scalar-gather warning and preserves the same
+        # mean loss after reduction in train_wm().
+        return {
+            name: value.reshape(1) if value.ndim == 0 else value
+            for name, value in losses.items()
+        }
 
 
 class _ActorLogitsForward(nn.Module):
@@ -710,6 +717,12 @@ def train(
         f"Training on {settings.device}; games={', '.join(selected_games)}; "
         f"gradient_steps={total_steps}; collectors={collect_workers}"
     )
+    if total_steps > 0:
+        schedule = ", ".join(
+            f"{percent}%=step {max(1, int(np.ceil(total_steps * percent / 100.0)))}"
+            for percent in range(10, 101, 10)
+        )
+        print(f"Evaluation schedule: {schedule}")
     np.random.seed(settings.seed)
     torch.manual_seed(settings.seed)
 
