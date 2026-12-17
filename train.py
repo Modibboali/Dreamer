@@ -1,5 +1,4 @@
 import argparse
-import csv
 import os
 from pathlib import Path
 import time
@@ -74,59 +73,6 @@ def save_checkpoints(checkpoint_dir, wm, actor, critic):
     torch.save(actor.state_dict(), checkpoint_dir / "actor.pth")
     torch.save(critic.state_dict(), checkpoint_dir / "critic.pth")
     print(f"Saved checkpoints to {checkpoint_dir.resolve()}")
-
-
-LOG_FIELDS = (
-    "timestamp",
-    "event",
-    "step",
-    "evaluation_percent",
-    "episode",
-    "game",
-    "return",
-    "episode_length",
-    "wm_loss",
-    "actor_loss",
-    "critic_loss",
-    "collection_seconds",
-    "update_seconds",
-    "environment_steps_per_second",
-    "updates_per_second",
-    "average_reward",
-    "valid_action_rate",
-    "invalid_actions",
-    "device",
-    "gpu_count",
-    "parallel_collectors",
-)
-
-
-class TrainingLogger:
-    """Write machine-readable metrics and concise human-readable progress."""
-
-    def __init__(self, path, device, parallel_collectors, gpu_count=1):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = self.path.open("w", newline="", encoding="utf-8")
-        self._writer = csv.DictWriter(self._file, fieldnames=LOG_FIELDS)
-        self._writer.writeheader()
-        self.device = str(device)
-        self.gpu_count = int(gpu_count)
-        self.parallel_collectors = int(parallel_collectors)
-
-    def log(self, event, **values):
-        row = {field: "" for field in LOG_FIELDS}
-        row.update(values)
-        row["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        row["event"] = event
-        row["device"] = self.device
-        row["gpu_count"] = self.gpu_count
-        row["parallel_collectors"] = self.parallel_collectors
-        self._writer.writerow(row)
-        self._file.flush()
-
-    def close(self):
-        self._file.close()
 
 
 class _WorldModelLossForward(nn.Module):
@@ -445,9 +391,7 @@ def collect_episode_batch(
     return stats
 
 
-def evaluate_all_games(
-    settings, wm, actor, step, eval_steps, logger, evaluation_percent=None
-):
+def evaluate_all_games(settings, wm, actor, step, eval_steps, evaluation_percent=None):
     """Run one deterministic, mask-safe episode in every Atari game."""
     if settings.env_mode != "atari":
         return []
@@ -492,19 +436,6 @@ def evaluate_all_games(
                 "invalid_actions": int(episode_length * (1.0 - valid_action_rate)),
             }
             results.append(result)
-            logger.log(
-                "evaluation",
-                step=step,
-                game=game,
-                episode_length=episode_length,
-                **{
-                    "evaluation_percent": evaluation_percent,
-                    "return": episode_return,
-                    "average_reward": average_reward,
-                    "valid_action_rate": valid_action_rate,
-                    "invalid_actions": result["invalid_actions"],
-                },
-            )
             print(
                 f"EVAL {evaluation_percent if evaluation_percent is not None else '?':>3}% "
                 f"({step:>6}) | {game:<14} | reward {episode_return:>8.2f} | "
@@ -664,7 +595,6 @@ def train(
     checkpoint_dir=None,
     cpu_threads=None,
     collect_workers=1,
-    log_file=None,
     eval_steps=None,
 ):
     """Train shared Dreamer components with round-robin environment scheduling.
@@ -708,11 +638,6 @@ def train(
         max(1, int(np.ceil(total_steps * percent / 100.0))): percent
         for percent in range(10, 101, 10)
     }
-    log_file = (
-        checkpoint_dir / "training_log.csv"
-        if log_file is None
-        else Path(log_file)
-    )
     print(
         f"Training on {settings.device}; games={', '.join(selected_games)}; "
         f"gradient_steps={total_steps}; collectors={collect_workers}"
@@ -742,13 +667,6 @@ def train(
     if gpu_count is not None:
         print(f"Using DataParallel across {gpu_count} CUDA GPUs.")
 
-    logger = TrainingLogger(
-        log_file,
-        settings.device,
-        collect_workers,
-        gpu_count=1 if gpu_count is None else gpu_count,
-    )
-    logger.log("run_start", step=0, game="|".join(selected_games))
     envs = {}
     episode_index = 0
     returns_log = []
@@ -784,22 +702,6 @@ def train(
         for item in stats:
             last_return = item["return"]
             returns_log.append(last_return)
-            logger.log(
-                "episode",
-                step=step,
-                episode=episode_index,
-                game=item["game"],
-                **{
-                    "return": item["return"],
-                    "episode_length": item["length"],
-                    "collection_seconds": last_collection_seconds,
-                    "environment_steps_per_second": (
-                        item["length"] / last_collection_seconds
-                        if last_collection_seconds > 0
-                        else 0.0
-                    ),
-                },
-            )
             print(
                 f"episode {episode_index:>5} | {item['game']:<14} | "
                 f"return {item['return']:>8.2f} | steps {item['length']:>4} | "
@@ -835,22 +737,6 @@ def train(
             actor_loss_value = float(actor_loss.detach().cpu().item())
             critic_loss_value = float(critic_loss.detach().cpu().item())
             updates_per_second = 1.0 / update_seconds if update_seconds > 0 else 0.0
-            logger.log(
-                "train_step",
-                step=step,
-                episode=episode_index,
-                **{
-                    "return": last_return,
-                    "wm_loss": wm_loss,
-                    "actor_loss": actor_loss_value,
-                    "critic_loss": critic_loss_value,
-                    "collection_seconds": last_collection_seconds,
-                    "update_seconds": update_seconds,
-                    "environment_steps_per_second": last_environment_steps_per_second,
-                    "updates_per_second": updates_per_second,
-                },
-            )
-
             if step % settings.log_every == 0:
                 print(
                     f"step {step:>6}/{total_steps} | wm {wm_loss:>8.3f} | "
@@ -870,7 +756,6 @@ def train(
                     actor,
                     completed_step,
                     eval_steps,
-                    logger,
                     evaluation_percent=evaluation_milestones[completed_step],
                 )
                 save_checkpoints(checkpoint_dir, wm, actor, critic)
@@ -881,14 +766,11 @@ def train(
                 actor,
                 0,
                 eval_steps,
-                logger,
                 evaluation_percent=0,
             )
-        logger.log("run_end", step=total_steps, episode=episode_index)
     finally:
         for env in envs.values():
             env.close()
-        logger.close()
 
     # Always leave a usable checkpoint in /kaggle/working, even when the run
     # ends before the next periodic save interval.
@@ -896,7 +778,7 @@ def train(
     return returns_log
 
 
-def smoke_test(checkpoint_dir=None, log_file=None):
+def smoke_test(checkpoint_dir=None):
     """Short CPU-friendly path that exercises all six Atari environments."""
     settings = Config(
         total_steps=1,
@@ -915,7 +797,6 @@ def smoke_test(checkpoint_dir=None, log_file=None):
     returns = train(
         settings,
         checkpoint_dir=checkpoint_dir,
-        log_file=log_file,
     )
     print(f"Atari smoke test passed; collected {len(returns)} episodes.")
 
@@ -988,11 +869,6 @@ if __name__ == "__main__":
         help="Explicit PyTorch CPU thread count when running without a GPU.",
     )
     parser.add_argument(
-        "--log-file",
-        default=None,
-        help="CSV metrics path; defaults to <checkpoint-dir>/training_log.csv.",
-    )
-    parser.add_argument(
         "--eval-steps",
         type=int,
         default=None,
@@ -1002,7 +878,6 @@ if __name__ == "__main__":
     if args.smoke_test:
         smoke_test(
             checkpoint_dir=args.checkpoint_dir,
-            log_file=args.log_file,
         )
     else:
         config_kwargs = {
@@ -1024,6 +899,5 @@ if __name__ == "__main__":
             games=args.games,
             checkpoint_dir=args.checkpoint_dir,
             cpu_threads=args.cpu_threads,
-            log_file=args.log_file,
             eval_steps=args.eval_steps,
         )
