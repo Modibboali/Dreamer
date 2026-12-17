@@ -80,6 +80,7 @@ LOG_FIELDS = (
     "timestamp",
     "event",
     "step",
+    "evaluation_percent",
     "episode",
     "game",
     "return",
@@ -437,7 +438,9 @@ def collect_episode_batch(
     return stats
 
 
-def evaluate_all_games(settings, wm, actor, step, eval_steps, logger):
+def evaluate_all_games(
+    settings, wm, actor, step, eval_steps, logger, evaluation_percent=None
+):
     """Run one deterministic, mask-safe episode in every Atari game."""
     if settings.env_mode != "atari":
         return []
@@ -488,6 +491,7 @@ def evaluate_all_games(settings, wm, actor, step, eval_steps, logger):
                 game=game,
                 episode_length=episode_length,
                 **{
+                    "evaluation_percent": evaluation_percent,
                     "return": episode_return,
                     "average_reward": average_reward,
                     "valid_action_rate": valid_action_rate,
@@ -495,7 +499,8 @@ def evaluate_all_games(settings, wm, actor, step, eval_steps, logger):
                 },
             )
             print(
-                f"EVAL {step:>6} | {game:<14} | reward {episode_return:>8.2f} | "
+                f"EVAL {evaluation_percent if evaluation_percent is not None else '?':>3}% "
+                f"({step:>6}) | {game:<14} | reward {episode_return:>8.2f} | "
                 f"avg {average_reward:>7.3f} | steps {episode_length:>4} | "
                 f"valid actions {valid_action_rate * 100:>6.2f}%"
             )
@@ -692,14 +697,10 @@ def train(
     eval_steps = settings.max_steps if eval_steps is None else int(eval_steps)
     if eval_steps <= 0:
         raise ValueError("eval_steps must be positive.")
-    evaluation_milestones = (
-        {0}
-        if total_steps == 0
-        else {
-            max(1, int(np.ceil(total_steps * fraction / 10.0)))
-            for fraction in range(1, 11)
-        }
-    )
+    evaluation_milestones = {0: 0} if total_steps == 0 else {
+        max(1, int(np.ceil(total_steps * percent / 100.0))): percent
+        for percent in range(10, 101, 10)
+    }
     log_file = (
         checkpoint_dir / "training_log.csv"
         if log_file is None
@@ -857,10 +858,19 @@ def train(
                     completed_step,
                     eval_steps,
                     logger,
+                    evaluation_percent=evaluation_milestones[completed_step],
                 )
                 save_checkpoints(checkpoint_dir, wm, actor, critic)
         if total_steps == 0:
-            evaluate_all_games(settings, wm, actor, 0, eval_steps, logger)
+            evaluate_all_games(
+                settings,
+                wm,
+                actor,
+                0,
+                eval_steps,
+                logger,
+                evaluation_percent=0,
+            )
         logger.log("run_end", step=total_steps, episode=episode_index)
     finally:
         for env in envs.values():
