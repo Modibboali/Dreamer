@@ -19,7 +19,7 @@ class Actor(nn.Module):
         self.fc2 = nn.Linear(hidden_dim, hidden_dim)
         self.fc3 = nn.Linear(hidden_dim, action_dim)
 
-    def forward(self, h, s, action_mask):
+    def _masked_logits(self, h, s, action_mask):
         """
         Args:
             h:           Deterministic state, shape (B, hidden_dim).
@@ -28,7 +28,7 @@ class Actor(nn.Module):
                          or a shared mask of shape (action_dim,).
 
         Returns:
-            OneHotCategorical distribution over valid actions.
+            Masked action logits.
         """
 
         if h.shape[:-1] != s.shape[:-1]:
@@ -91,6 +91,7 @@ class Actor(nn.Module):
                 "Every batch element must have at least one valid action."
             )
         # Invalid actions receive zero probability.
-        masked_logits = logits.masked_fill(~mask, float("-inf"))
+        return logits.masked_fill(~mask, float("-inf"))
 
-        return OneHotCategorical(logits=masked_logits)
+    def forward(self, h, s, action_mask):
+        return OneHotCategorical(logits=self._masked_logits(h, s, action_mask))

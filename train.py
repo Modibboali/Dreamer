@@ -3,11 +3,12 @@ import csv
 import os
 from pathlib import Path
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributions import OneHotCategorical
 
 try:
     from tqdm import tqdm
@@ -90,7 +91,11 @@ LOG_FIELDS = (
     "update_seconds",
     "environment_steps_per_second",
     "updates_per_second",
+    "average_reward",
+    "valid_action_rate",
+    "invalid_actions",
     "device",
+    "gpu_count",
     "parallel_collectors",
 )
 
@@ -98,13 +103,14 @@ LOG_FIELDS = (
 class TrainingLogger:
     """Write machine-readable metrics and concise human-readable progress."""
 
-    def __init__(self, path, device, parallel_collectors):
+    def __init__(self, path, device, parallel_collectors, gpu_count=1):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._file = self.path.open("w", newline="", encoding="utf-8")
         self._writer = csv.DictWriter(self._file, fieldnames=LOG_FIELDS)
         self._writer.writeheader()
         self.device = str(device)
+        self.gpu_count = int(gpu_count)
         self.parallel_collectors = int(parallel_collectors)
 
     def log(self, event, **values):
@@ -113,12 +119,74 @@ class TrainingLogger:
         row["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         row["event"] = event
         row["device"] = self.device
+        row["gpu_count"] = self.gpu_count
         row["parallel_collectors"] = self.parallel_collectors
         self._writer.writerow(row)
         self._file.flush()
 
     def close(self):
         self._file.close()
+
+
+class _WorldModelLossForward(nn.Module):
+    """Expose WorldModel.compute_loss through DataParallel.forward."""
+
+    def __init__(self, world_model):
+        super().__init__()
+        self.world_model = world_model
+
+    def forward(self, obs_seq, action_seq, reward_seq, continue_seq):
+        return self.world_model.compute_loss(
+            obs_seq, action_seq, reward_seq, continue_seq
+        )
+
+
+class _ActorLogitsForward(nn.Module):
+    """Return tensors so DataParallel can gather actor outputs."""
+
+    def __init__(self, actor):
+        super().__init__()
+        self.actor = actor
+
+    def forward(self, h, s, action_mask):
+        return self.actor._masked_logits(h, s, action_mask)
+
+
+class _ParallelMaskedActor(nn.Module):
+    """Rebuild the masked categorical distribution after multi-GPU gather."""
+
+    def __init__(self, actor, device_ids):
+        super().__init__()
+        self.logits = nn.DataParallel(
+            _ActorLogitsForward(actor), device_ids=device_ids
+        )
+
+    def forward(self, h, s, action_mask):
+        return OneHotCategorical(logits=self.logits(h, s, action_mask))
+
+
+def build_multi_gpu_models(settings, wm, actor, critic, target_critic):
+    """Create DataParallel forward paths when multiple CUDA devices exist.
+
+    The original model objects remain the optimizer/checkpoint owners. The
+    wrappers only parallelize tensor-producing forward calls, which avoids
+    trying to gather Python distribution objects or RSSM state containers.
+    """
+    if torch.device(settings.device).type != "cuda":
+        return None, actor, critic, target_critic, None
+
+    gpu_count = torch.cuda.device_count()
+    if gpu_count < 2:
+        return None, actor, critic, target_critic, None
+
+    device_ids = list(range(gpu_count))
+    wm_loss = nn.DataParallel(
+        _WorldModelLossForward(wm), device_ids=device_ids
+    )
+    actor_policy = _ParallelMaskedActor(actor, device_ids)
+    critic_policy = nn.DataParallel(critic, device_ids=device_ids)
+    target_policy = nn.DataParallel(target_critic, device_ids=device_ids)
+    return wm_loss, actor_policy, critic_policy, target_policy, gpu_count
 
 
 def build_agent(settings):
@@ -213,6 +281,7 @@ def collect_episode(
     random_actions=False,
     seed=None,
     return_episode=False,
+    deterministic=False,
 ):
     """Collect one episode through the real Dreamer posterior/action path.
 
@@ -253,6 +322,7 @@ def collect_episode(
                     s,
                     action_mask,
                     device=device,
+                    deterministic=deterministic,
                 )
 
             action_onehot = F.one_hot(
@@ -367,7 +437,79 @@ def collect_episode_batch(
     return stats
 
 
-def train_wm(buffer, wm, wm_opt, settings):
+def evaluate_all_games(settings, wm, actor, step, eval_steps, logger):
+    """Run one deterministic, mask-safe episode in every Atari game."""
+    if settings.env_mode != "atari":
+        return []
+
+    games = tuple(settings.atari_games)
+    eval_envs = _make_envs(settings, games)
+    results = []
+    wm_training = wm.training
+    actor_training = actor.training
+    wm.eval()
+    actor.eval()
+    try:
+        for offset, game in enumerate(games):
+            episode_return, episode = collect_episode(
+                eval_envs[game],
+                wm,
+                actor,
+                None,
+                eval_steps,
+                action_dim=settings.action_dim,
+                device=settings.device,
+                random_actions=False,
+                seed=settings.seed + step + offset,
+                return_episode=True,
+                deterministic=True,
+            )
+            actions = np.asarray(episode["actions"], dtype=np.int64)
+            mask = episode["action_mask"]
+            valid_action_rate = (
+                float(np.mean(mask[actions])) if len(actions) else 1.0
+            )
+            episode_length = len(actions)
+            average_reward = (
+                episode_return / episode_length if episode_length else 0.0
+            )
+            result = {
+                "game": game,
+                "return": episode_return,
+                "length": episode_length,
+                "average_reward": average_reward,
+                "valid_action_rate": valid_action_rate,
+                "invalid_actions": int(episode_length * (1.0 - valid_action_rate)),
+            }
+            results.append(result)
+            logger.log(
+                "evaluation",
+                step=step,
+                game=game,
+                episode_length=episode_length,
+                **{
+                    "return": episode_return,
+                    "average_reward": average_reward,
+                    "valid_action_rate": valid_action_rate,
+                    "invalid_actions": result["invalid_actions"],
+                },
+            )
+            print(
+                f"EVAL {step:>6} | {game:<14} | reward {episode_return:>8.2f} | "
+                f"avg {average_reward:>7.3f} | steps {episode_length:>4} | "
+                f"valid actions {valid_action_rate * 100:>6.2f}%"
+            )
+    finally:
+        if wm_training:
+            wm.train()
+        if actor_training:
+            actor.train()
+        for env in eval_envs.values():
+            env.close()
+    return results
+
+
+def train_wm(buffer, wm, wm_opt, settings, wm_loss_model=None):
     obs_np, action_np, reward_np, continue_np, _ = buffer.sample_sequence(
         batch_size=settings.batch_size,
         seq_len=settings.seq_len,
@@ -381,12 +523,20 @@ def train_wm(buffer, wm, wm_opt, settings):
     rewards = torch.from_numpy(reward_np).float().to(settings.device)
     continues = torch.from_numpy(continue_np).float().to(settings.device).unsqueeze(-1)
 
-    losses = wm.compute_loss(
-        obs_seq=obs,
-        action_seq=action,
-        reward_seq=rewards,
-        continue_seq=continues,
-    )
+    if wm_loss_model is None:
+        losses = wm.compute_loss(
+            obs_seq=obs,
+            action_seq=action,
+            reward_seq=rewards,
+            continue_seq=continues,
+        )
+    else:
+        losses = wm_loss_model(obs, action, rewards, continues)
+        # DataParallel gathers scalar losses into one value per GPU.
+        losses = {
+            name: value.mean() if value.ndim else value
+            for name, value in losses.items()
+        }
     wm_opt.zero_grad()
     losses["total_loss"].backward()
     torch.nn.utils.clip_grad_norm_(wm.parameters(), settings.grad_clip)
@@ -403,6 +553,9 @@ def train_actor_critic(
     a_opt,
     c_opt,
     settings,
+    actor_policy=None,
+    critic_policy=None,
+    target_critic_policy=None,
 ):
     # The World Model was optimized in the preceding phase. Clear those
     # gradients so Actor-Critic optimization cannot leave stale gradients
@@ -419,6 +572,13 @@ def train_actor_critic(
         num_classes=settings.action_dim,
     ).float().to(settings.device)
     action_masks = torch.from_numpy(mask_np).to(settings.device)
+    actor_policy = actor if actor_policy is None else actor_policy
+    critic_policy = critic if critic_policy is None else critic_policy
+    target_critic_policy = (
+        target_critic
+        if target_critic_policy is None
+        else target_critic_policy
+    )
 
     with torch.no_grad():
         wm_out = wm.observe(obs, action)
@@ -438,9 +598,9 @@ def train_actor_critic(
     )
     actor_loss, critic_loss = compute_loss(
         wm,
-        actor,
-        critic,
-        target_critic,
+        actor_policy,
+        critic_policy,
+        target_critic_policy,
         wm.twohot,
         rollout=rollout,
         entropy_coef=settings.entropy_coef,
@@ -493,13 +653,14 @@ def train(
     cpu_threads=None,
     collect_workers=1,
     log_file=None,
+    eval_steps=None,
 ):
     """Train shared Dreamer components with round-robin environment scheduling.
 
     The optional arguments make this function convenient to call from a
-    Kaggle notebook while retaining the original programmatic API. When
-    ``collect_workers`` is greater than one, independent game rollouts run in
-    parallel and replay/optimizer updates remain in the main thread.
+    Kaggle notebook while retaining the original programmatic API. Rollout
+    collection is intentionally sequential; CUDA parallelism is applied to
+    model forward/backward work instead of sharing one model across threads.
     """
     settings = settings or Config()
     configure_cpu_threads(cpu_threads)
@@ -523,13 +684,22 @@ def train(
             "total_steps and warmup_episodes must be non-negative, and "
             "collect_every must be positive."
         )
-    if collect_workers <= 0:
-        raise ValueError("collect_workers must be positive.")
-    if collect_workers > len(selected_games):
+    if collect_workers != 1:
         raise ValueError(
-            "collect_workers cannot exceed the number of selected games; "
-            "each collector needs its own environment."
+            "collect_workers is no longer used for training; leave it at 1. "
+            "Multiple CUDA GPUs are used automatically for model updates."
         )
+    eval_steps = settings.max_steps if eval_steps is None else int(eval_steps)
+    if eval_steps <= 0:
+        raise ValueError("eval_steps must be positive.")
+    evaluation_milestones = (
+        {0}
+        if total_steps == 0
+        else {
+            max(1, int(np.ceil(total_steps * fraction / 10.0)))
+            for fraction in range(1, 11)
+        }
+    )
     log_file = (
         checkpoint_dir / "training_log.csv"
         if log_file is None
@@ -552,11 +722,20 @@ def train(
     wm_opt = torch.optim.Adam(wm.parameters(), lr=settings.wm_lr)
     actor_opt = torch.optim.Adam(actor.parameters(), lr=settings.a_lr)
     critic_opt = torch.optim.Adam(critic.parameters(), lr=settings.c_lr)
+    wm_loss_model, actor_policy, critic_policy, target_critic_policy, gpu_count = (
+        build_multi_gpu_models(settings, wm, actor, critic, target_critic)
+    )
+    if gpu_count is not None:
+        print(f"Using DataParallel across {gpu_count} CUDA GPUs.")
 
-    logger = TrainingLogger(log_file, settings.device, collect_workers)
+    logger = TrainingLogger(
+        log_file,
+        settings.device,
+        collect_workers,
+        gpu_count=1 if gpu_count is None else gpu_count,
+    )
     logger.log("run_start", step=0, game="|".join(selected_games))
     envs = {}
-    collector_executor = None
     episode_index = 0
     returns_log = []
     last_return = 0.0
@@ -579,7 +758,7 @@ def train(
             settings.device,
             random_actions,
             settings.seed + episode_index,
-            executor=collector_executor,
+            executor=None,
         )
         last_collection_seconds = time.perf_counter() - collection_start
         episode_index += len(stats)
@@ -616,35 +795,26 @@ def train(
 
     try:
         envs = _make_envs(settings, selected_games)
-        if collect_workers > 1:
-            collector_executor = ThreadPoolExecutor(max_workers=collect_workers)
 
         while episode_index < warmup_episodes:
-            batch_size = min(
-                collect_workers,
-                len(selected_games),
-                warmup_episodes - episode_index,
-            )
-            batch_games = [
-                selected_games[(episode_index + offset) % len(selected_games)]
-                for offset in range(batch_size)
-            ]
+            batch_games = [selected_games[episode_index % len(selected_games)]]
             collect_games(batch_games, random_actions=True, step=0)
 
         for step in tqdm(range(total_steps)):
             update_start = time.perf_counter()
             if step % collect_every == 0:
-                batch_size = min(collect_workers, len(selected_games))
-                batch_games = [
-                    selected_games[(episode_index + offset) % len(selected_games)]
-                    for offset in range(batch_size)
-                ]
+                batch_games = [selected_games[episode_index % len(selected_games)]]
                 collect_games(batch_games, random_actions=False, step=step)
 
-            wm_losses = train_wm(buffer, wm, wm_opt, settings)
+            wm_losses = train_wm(
+                buffer, wm, wm_opt, settings, wm_loss_model=wm_loss_model
+            )
             actor_loss, critic_loss = train_actor_critic(
                 buffer, wm, actor, critic, target_critic,
                 actor_opt, critic_opt, settings,
+                actor_policy=actor_policy,
+                critic_policy=critic_policy,
+                target_critic_policy=target_critic_policy,
             )
             update_seconds = time.perf_counter() - update_start
             wm_loss = float(wm_losses["total_loss"].detach().cpu().item())
@@ -678,9 +848,21 @@ def train(
 
             if step % settings.save_every == 0:
                 save_checkpoints(checkpoint_dir, wm, actor, critic)
+            completed_step = step + 1
+            if completed_step in evaluation_milestones:
+                evaluate_all_games(
+                    settings,
+                    wm,
+                    actor,
+                    completed_step,
+                    eval_steps,
+                    logger,
+                )
+                save_checkpoints(checkpoint_dir, wm, actor, critic)
+        if total_steps == 0:
+            evaluate_all_games(settings, wm, actor, 0, eval_steps, logger)
+        logger.log("run_end", step=total_steps, episode=episode_index)
     finally:
-        if collector_executor is not None:
-            collector_executor.shutdown(wait=True)
         for env in envs.values():
             env.close()
         logger.close()
@@ -691,7 +873,7 @@ def train(
     return returns_log
 
 
-def smoke_test(checkpoint_dir=None, collect_workers=1, log_file=None):
+def smoke_test(checkpoint_dir=None, log_file=None):
     """Short CPU-friendly path that exercises all six Atari environments."""
     settings = Config(
         total_steps=1,
@@ -710,7 +892,6 @@ def smoke_test(checkpoint_dir=None, collect_workers=1, log_file=None):
     returns = train(
         settings,
         checkpoint_dir=checkpoint_dir,
-        collect_workers=collect_workers,
         log_file=log_file,
     )
     print(f"Atari smoke test passed; collected {len(returns)} episodes.")
@@ -784,24 +965,20 @@ if __name__ == "__main__":
         help="Explicit PyTorch CPU thread count when running without a GPU.",
     )
     parser.add_argument(
-        "--collect-workers",
-        type=int,
-        default=1,
-        help=(
-            "Parallel Atari rollout workers. Use 6 for all six games; "
-            "default 1 preserves sequential collection."
-        ),
-    )
-    parser.add_argument(
         "--log-file",
         default=None,
         help="CSV metrics path; defaults to <checkpoint-dir>/training_log.csv.",
+    )
+    parser.add_argument(
+        "--eval-steps",
+        type=int,
+        default=None,
+        help="Maximum steps per evaluation episode; default is --max-steps.",
     )
     args = parser.parse_args()
     if args.smoke_test:
         smoke_test(
             checkpoint_dir=args.checkpoint_dir,
-            collect_workers=args.collect_workers,
             log_file=args.log_file,
         )
     else:
@@ -824,6 +1001,6 @@ if __name__ == "__main__":
             games=args.games,
             checkpoint_dir=args.checkpoint_dir,
             cpu_threads=args.cpu_threads,
-            collect_workers=args.collect_workers,
             log_file=args.log_file,
+            eval_steps=args.eval_steps,
         )
