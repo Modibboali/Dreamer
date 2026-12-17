@@ -1,5 +1,6 @@
 import argparse
 import os
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -22,6 +23,53 @@ from config import Config
 
 ACTION_DIM = 18
 OBS_SHAPE = (64, 64, 3)
+DEFAULT_ATARI_GAMES = (
+    "breakout",
+    "pong",
+    "space_invaders",
+    "qbert",
+    "seaquest",
+    "ms_pacman",
+)
+
+
+def default_checkpoint_dir():
+    """Return a writable checkpoint directory for local and Kaggle runs."""
+    kaggle = bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE")) or Path(
+        "/kaggle/working"
+    ).exists()
+    return Path("/kaggle/working/checkpoint" if kaggle else "checkpoint")
+
+
+def configure_cpu_threads(cpu_threads=None):
+    """Configure PyTorch CPU parallelism before model execution begins.
+
+    Environment stepping is still sequential, but this lets CPU tensor
+    operations use an explicitly selected number of threads when no GPU is
+    available. ``None`` leaves PyTorch's default thread policy unchanged.
+    """
+    if cpu_threads is None:
+        return
+    cpu_threads = int(cpu_threads)
+    if cpu_threads <= 0:
+        raise ValueError("cpu_threads must be positive when provided.")
+    torch.set_num_threads(cpu_threads)
+    try:
+        # Inter-op threads can only be changed before parallel work starts.
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        # This is harmless when train() is called more than once in a process.
+        pass
+
+
+def save_checkpoints(checkpoint_dir, wm, actor, critic):
+    """Save the trained components to a Kaggle-persisted or local directory."""
+    checkpoint_dir = Path(checkpoint_dir)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(wm.state_dict(), checkpoint_dir / "wm.pth")
+    torch.save(actor.state_dict(), checkpoint_dir / "actor.pth")
+    torch.save(critic.state_dict(), checkpoint_dir / "critic.pth")
+    print(f"Saved checkpoints to {checkpoint_dir.resolve()}")
 
 
 def build_agent(settings):
@@ -300,15 +348,30 @@ def _make_envs(settings, games):
     raise ValueError(f"Unknown env_mode '{settings.env_mode}'.")
 
 
-def train(settings=None, total_steps=None, warmup_episodes=None, collect_every=None,
-          games=None):
-    """Train shared Dreamer components with round-robin environment scheduling."""
+def train(
+    settings=None,
+    total_steps=None,
+    warmup_episodes=None,
+    collect_every=None,
+    games=None,
+    checkpoint_dir=None,
+    cpu_threads=None,
+):
+    """Train shared Dreamer components with round-robin environment scheduling.
+
+    The optional arguments make this function convenient to call from a
+    Kaggle notebook while retaining the original programmatic API.
+    """
     settings = settings or Config()
+    configure_cpu_threads(cpu_threads)
     total_steps = settings.total_steps if total_steps is None else total_steps
     warmup_episodes = (
         settings.warmup_episodes if warmup_episodes is None else warmup_episodes
     )
     collect_every = settings.collect_every if collect_every is None else collect_every
+    checkpoint_dir = (
+        default_checkpoint_dir() if checkpoint_dir is None else Path(checkpoint_dir)
+    )
     selected_games = (
         ("crafter",)
         if settings.env_mode == "crafter" and games is None
@@ -320,6 +383,10 @@ def train(settings=None, total_steps=None, warmup_episodes=None, collect_every=N
             "total_steps and warmup_episodes must be non-negative, and "
             "collect_every must be positive."
         )
+    print(
+        f"Training on {settings.device}; games={', '.join(selected_games)}; "
+        f"gradient_steps={total_steps}"
+    )
     np.random.seed(settings.seed)
     torch.manual_seed(settings.seed)
 
@@ -375,18 +442,18 @@ def train(settings=None, total_steps=None, warmup_episodes=None, collect_every=N
                 )
 
             if step % settings.save_every == 0:
-                os.makedirs("checkpoint", exist_ok=True)
-                torch.save(wm.state_dict(), "checkpoint/wm.pth")
-                torch.save(actor.state_dict(), "checkpoint/actor.pth")
-                torch.save(critic.state_dict(), "checkpoint/critic.pth")
+                save_checkpoints(checkpoint_dir, wm, actor, critic)
     finally:
         for env in envs.values():
             env.close()
 
+    # Always leave a usable checkpoint in /kaggle/working, even when the run
+    # ends before the next periodic save interval.
+    save_checkpoints(checkpoint_dir, wm, actor, critic)
     return returns_log
 
 
-def smoke_test():
+def smoke_test(checkpoint_dir=None):
     """Short CPU-friendly path that exercises all six Atari environments."""
     settings = Config(
         total_steps=1,
@@ -402,7 +469,7 @@ def smoke_test():
         save_every=10_000,
         env_mode="atari",
     )
-    returns = train(settings)
+    returns = train(settings, checkpoint_dir=checkpoint_dir)
     print(f"Atari smoke test passed; collected {len(returns)} episodes.")
 
 
@@ -413,8 +480,87 @@ if __name__ == "__main__":
         action="store_true",
         help="Run one short masked-training pass across all six Atari games.",
     )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="Number of gradient steps; default comes from Config (100).",
+    )
+    parser.add_argument(
+        "--warmup-episodes",
+        type=int,
+        default=None,
+        help="Random episodes collected before training; default is one per game.",
+    )
+    parser.add_argument(
+        "--collect-every",
+        type=int,
+        default=None,
+        help="Collect a new episode every N gradient steps.",
+    )
+    parser.add_argument(
+        "--games",
+        nargs="+",
+        choices=DEFAULT_ATARI_GAMES,
+        default=None,
+        help="Subset of Atari games; default is all six games in round-robin order.",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Maximum environment steps per collected episode.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Training batch size.",
+    )
+    parser.add_argument(
+        "--seq-len",
+        type=int,
+        default=None,
+        help="Replay sequence length.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed.",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        default=None,
+        help="Output directory; defaults to /kaggle/working/checkpoint on Kaggle.",
+    )
+    parser.add_argument(
+        "--cpu-threads",
+        type=int,
+        default=None,
+        help="Explicit PyTorch CPU thread count when running without a GPU.",
+    )
     args = parser.parse_args()
     if args.smoke_test:
-        smoke_test()
+        smoke_test(checkpoint_dir=args.checkpoint_dir)
     else:
-        train()
+        config_kwargs = {
+            name: value
+            for name, value in {
+                "max_steps": args.max_steps,
+                "batch_size": args.batch_size,
+                "seq_len": args.seq_len,
+                "seed": args.seed,
+            }.items()
+            if value is not None
+        }
+        settings = Config(**config_kwargs)
+        train(
+            settings,
+            total_steps=args.steps,
+            warmup_episodes=args.warmup_episodes,
+            collect_every=args.collect_every,
+            games=args.games,
+            checkpoint_dir=args.checkpoint_dir,
+            cpu_threads=args.cpu_threads,
+        )
